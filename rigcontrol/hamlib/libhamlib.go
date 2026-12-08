@@ -2,14 +2,15 @@
 // Use of this source code is governed by the MIT-license that can be
 // found in the LICENSE file.
 
-// +build cgo
-// +build libhamlib
+//go:build cgo && libhamlib
+// +build cgo,libhamlib
 
 package hamlib
 
 /*
 #cgo LDFLAGS: -lhamlib
 #include <string.h>
+#include <stdlib.h>
 #include <hamlib/rig.h>
 
 void setBaudRate(RIG *r, int rate);
@@ -23,6 +24,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"unsafe"
 )
 
 var ErrUnknownModel = errors.New("Unknown rig model")
@@ -30,7 +32,7 @@ var ErrUnknownModel = errors.New("Unknown rig model")
 // Rig represents a receiver or tranceiver.
 //
 // It holds the data connection to the device.
-type SerialRig struct{ r C.RIG }
+type SerialRig struct{ r *C.RIG }
 
 // VFO (Variable Frequency Oscillator) represents a tunable channel,
 // from the radio operator's view.
@@ -80,22 +82,27 @@ func OpenSerial(model RigModel, path string, baudrate int) (*SerialRig, error) {
 	C.setBaudRate(rig, C.int(baudrate))
 
 	// Set path to tty
-	C.strncpy(&rig.state.rigport.pathname[0], C.CString(path), C.HAMLIB_FILPATHLEN-1)
+	cPath := C.CString(path)
+	C.strncpy(&rig.state.rigport.pathname[0], cPath, C.HAMLIB_FILPATHLEN-1)
+	C.free(unsafe.Pointer(cPath))
 
 	err := codeToError(C.rig_open(rig))
 	if err != nil {
+		C.rig_cleanup(rig)
 		return nil, fmt.Errorf("Unable to open rig: %s", err)
 	}
 
-	return &SerialRig{*rig}, nil
+	return &SerialRig{rig}, nil
 }
 
 // OpenSerialURI connects to the transceiver and returns a ready to use Rig.
 //
 // Expects a valid URI with path to a tty or COM-port.
 // Additional query parameters:
-//    model    (integer)
-//    baudrate (integer)
+//
+//	model    (integer)
+//	baudrate (integer)
+//
 // E.g. "/dev/ttyS0?model=123&baudrate=9600".
 //
 // Caller must remember to Close the Rig after use.
@@ -128,8 +135,13 @@ func OpenSerialURI(uri string) (*SerialRig, error) {
 
 // Closes the connection to the Rig.
 func (r *SerialRig) Close() error {
-	C.rig_close(&r.r)
-	return nil
+	if r.r == nil {
+		return nil
+	}
+	err := codeToError(C.rig_close(r.r))
+	C.rig_cleanup(r.r)
+	r.r = nil
+	return err
 }
 
 // Returns the Rig's active VFO (for control).
@@ -148,7 +160,7 @@ func (r *SerialRig) VFOB() (VFO, error) {
 }
 
 func (r *SerialRig) SetPowerState(pwr PowerState) error {
-	return codeToError(C.rig_set_powerstat(&r.r, C.powerstat_t(pwr)))
+	return codeToError(C.rig_set_powerstat(r.r, C.powerstat_t(pwr)))
 }
 
 // Enable (or disable) PTT on this VFO.
@@ -160,33 +172,33 @@ func (v cVFO) SetPTT(on bool) error {
 		ns = C.RIG_PTT_OFF
 	}
 
-	return codeToError(C.rig_set_ptt(&v.r.r, v.v, ns))
+	return codeToError(C.rig_set_ptt(v.r.r, v.v, ns))
 }
 
 // GetPTT returns the PTT state for this VFO.
 func (v cVFO) GetPTT() (bool, error) {
 	var ptt C.ptt_t
-	err := codeToError(C.rig_get_ptt(&v.r.r, v.v, &ptt))
+	err := codeToError(C.rig_get_ptt(v.r.r, v.v, &ptt))
 	return ptt == C.RIG_PTT_ON, err
 }
 
 // Sets the dial frequency for this VFO.
 func (v cVFO) SetFreq(freq int) error {
 	return codeToError(
-		C.rig_set_freq(&v.r.r, v.v, C.freq_t(freq)),
+		C.rig_set_freq(v.r.r, v.v, C.freq_t(freq)),
 	)
 }
 
 // Gets the dial frequency for this VFO.
 func (v cVFO) GetFreq() (int, error) {
 	var freq C.freq_t
-	err := codeToError(C.rig_get_freq(&v.r.r, v.v, &freq))
+	err := codeToError(C.rig_get_freq(v.r.r, v.v, &freq))
 	return int(freq), err
 }
 
 // SetMode switches to the given Mode using the supplied passband bandwidth.
 func (v cVFO) SetMode(m Mode, pbw int) error {
-	return codeToError(C.rig_set_mode(&v.r.r, v.v,
+	return codeToError(C.rig_set_mode(v.r.r, v.v,
 		C.rmode_t(m),
 		C.pbwidth_t(pbw),
 	))
@@ -196,23 +208,23 @@ func (v cVFO) SetMode(m Mode, pbw int) error {
 func (v cVFO) GetMode() (m Mode, pwb int, err error) {
 	var cm C.rmode_t
 	var cpwb C.pbwidth_t
-	err = codeToError(C.rig_get_mode(&v.r.r, v.v, &cm, &cpwb))
+	err = codeToError(C.rig_get_mode(v.r.r, v.v, &cm, &cpwb))
 	return Mode(cm), int(cpwb), err
 }
 
 // Returns the narrow (closest) passband for the given Mode.
 func (r *SerialRig) PassbandNarrow(m Mode) int {
-	return int(C.rig_passband_narrow(&r.r, C.rmode_t(m)))
+	return int(C.rig_passband_narrow(r.r, C.rmode_t(m)))
 }
 
 // Returns the normal (default) passband for the given Mode.
 func (r *SerialRig) PassbandNormal(m Mode) int {
-	return int(C.rig_passband_normal(&r.r, C.rmode_t(m)))
+	return int(C.rig_passband_normal(r.r, C.rmode_t(m)))
 }
 
 // Returns the wide (default) passband for the given Mode.
 func (r *SerialRig) PassbandWide(m Mode) int {
-	return int(C.rig_passband_wide(&r.r, C.rmode_t(m)))
+	return int(C.rig_passband_wide(r.r, C.rmode_t(m)))
 }
 
 func codeToError(code C.int) error {
