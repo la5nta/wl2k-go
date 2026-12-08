@@ -6,6 +6,7 @@ package ardop
 
 import (
 	"log"
+	"sync"
 	"time"
 )
 
@@ -58,16 +59,20 @@ func (r rawReceiver) doneChan() <-chan struct{} {
 }
 
 type broadcaster struct {
-	msgs     chan ctrlMsg  // send on this will broadcast
-	register chan receiver // send on this will register
+	msgs      chan ctrlMsg  // send on this will broadcast
+	register  chan receiver // send on this will register
+	done      chan struct{}
+	closeOnce *sync.Once
 }
 
 func newBroadcaster() broadcaster {
 	receivers := make([]receiver, 0, 1)
 
 	b := broadcaster{
-		msgs:     make(chan ctrlMsg),
-		register: make(chan receiver),
+		msgs:      make(chan ctrlMsg),
+		register:  make(chan receiver),
+		done:      make(chan struct{}),
+		closeOnce: new(sync.Once),
 	}
 
 	go func() {
@@ -80,15 +85,16 @@ func newBroadcaster() broadcaster {
 
 		for {
 			select {
+			case <-b.done:
+				return
 			case r := <-b.register:
 				receivers = append(receivers, r)
-			case msg, ok := <-b.msgs:
-				if !ok {
-					return
-				}
+			case msg := <-b.msgs:
 				for i := 0; i < len(receivers); i++ {
 					r := receivers[i]
 					select {
+					case <-b.done:
+						return
 					case <-r.doneChan():
 						// the receiver is done, remove it
 						close(r.sendChan())
@@ -117,7 +123,11 @@ func (b *broadcaster) Listen() rawReceiver {
 		make(chan ctrlMsg, 3),
 		make(chan struct{}),
 	}
-	b.register <- r
+	select {
+	case b.register <- r:
+	case <-b.done:
+		close(r.msgs)
+	}
 	return r
 }
 
@@ -129,21 +139,34 @@ func (b *broadcaster) ListenState() StateReceiver {
 		cs:   cs,
 	}
 	go func() {
+		defer close(cs)
 		for msg := range r.msgs {
 			if msg.cmd == cmdNewState {
-				cs <- msg.State()
+				select {
+				case cs <- msg.State():
+				case <-r.done:
+					return
+				case <-b.done:
+					return
+				}
 			}
 		}
-		close(cs)
 	}()
-	b.register <- r
+	select {
+	case b.register <- r:
+	case <-b.done:
+		close(r.msgs)
+	}
 	return r
 }
 
 func (b *broadcaster) Send(msg ctrlMsg) {
-	b.msgs <- msg
+	select {
+	case b.msgs <- msg:
+	case <-b.done:
+	}
 }
 
 func (b *broadcaster) Close() {
-	close(b.msgs)
+	b.closeOnce.Do(func() { close(b.done) })
 }

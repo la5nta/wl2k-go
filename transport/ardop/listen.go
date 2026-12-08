@@ -54,14 +54,16 @@ func (tnc *TNC) Listen() (ln net.Listener, err error) {
 
 	incoming := make(chan net.Conn)
 	quit := make(chan struct{})
-	errors := make(chan error)
+	errors := make(chan error, 1)
 
 	mycall, err := tnc.MyCall()
 	if err != nil {
+		tnc.listenerActive = false
 		return nil, fmt.Errorf("Unable to get mycall: %s", err)
 	}
 
 	if err := tnc.SetListenEnabled(true); err != nil {
+		tnc.listenerActive = false
 		return nil, fmt.Errorf("TNC failed to enable listening: %s", err)
 	}
 
@@ -111,7 +113,11 @@ func (tnc *TNC) Listen() (ln net.Listener, err error) {
 						isTCP:      tnc.isTCP,
 					}
 					tnc.connected = true
-					incoming <- tnc.data
+					select {
+					case incoming <- tnc.data:
+					case <-quit:
+						return
+					}
 					targetcall = ""
 				}
 			}

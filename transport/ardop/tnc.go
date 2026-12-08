@@ -35,8 +35,9 @@ type TNC struct {
 
 	busy bool
 
-	state State
-	heard map[string]time.Time
+	state   State
+	heard   map[string]time.Time
+	heardMu sync.RWMutex
 
 	selfClose bool
 
@@ -49,6 +50,7 @@ type TNC struct {
 	connected      bool
 	listenerActive bool
 	closed         bool
+	done           chan struct{}
 	closeOnce      sync.Once
 
 	beacon *beacon
@@ -65,13 +67,17 @@ func OpenTCP(addr string, mycall, gridSquare string) (*TNC, error) {
 	raddr, _ := net.ResolveTCPAddr("tcp", dataAddr)
 	dataConn, err := net.DialTCP(`tcp`, nil, raddr)
 	if err != nil {
+		ctrlConn.Close()
 		return nil, err
 	}
 
 	tnc := newTNC(ctrlConn, dataConn)
 	tnc.isTCP = true
-
-	return tnc, open(tnc, mycall, gridSquare)
+	if err := open(tnc, mycall, gridSquare); err != nil {
+		tnc.close()
+		return nil, err
+	}
+	return tnc, nil
 }
 
 func newTNC(ctrl io.ReadWriteCloser, dataConn *net.TCPConn) *TNC {
@@ -81,13 +87,18 @@ func newTNC(ctrl io.ReadWriteCloser, dataConn *net.TCPConn) *TNC {
 		ctrl:     ctrl,
 		dataConn: dataConn,
 		heard:    make(map[string]time.Time),
+		done:     make(chan struct{}),
 	}
 }
 
 // Open opens and initializes an ardop TNC.
 func Open(ctrl io.ReadWriteCloser, mycall, gridSquare string) (*TNC, error) {
 	tnc := newTNC(ctrl, nil)
-	return tnc, open(tnc, mycall, gridSquare)
+	if err := open(tnc, mycall, gridSquare); err != nil {
+		tnc.close()
+		return nil, err
+	}
+	return tnc, nil
 }
 
 func open(tnc *TNC, mycall, gridSquare string) error {
@@ -169,13 +180,21 @@ func (tnc *TNC) init() (err error) {
 	return nil
 }
 
-func decodeTNCStream(fType byte, rd *bufio.Reader, isTCP bool, frames chan<- frame, errors chan<- error) {
+func decodeTNCStream(fType byte, rd *bufio.Reader, isTCP bool, frames chan<- frame, errors chan<- error, done <-chan struct{}) {
 	for {
 		frame, err := readFrameOfType(fType, rd, isTCP)
 		if err != nil {
-			errors <- err
+			select {
+			case errors <- err:
+			case <-done:
+				return
+			}
 		} else {
-			frames <- frame
+			select {
+			case frames <- frame:
+			case <-done:
+				return
+			}
 		}
 
 		if err == io.EOF {
@@ -186,16 +205,20 @@ func decodeTNCStream(fType byte, rd *bufio.Reader, isTCP bool, frames chan<- fra
 
 func (tnc *TNC) runControlLoop() error {
 	rd := bufio.NewReader(tnc.ctrl)
+	out := make(chan string)
+	dataOut := make(chan []byte)
+	tnc.out = out
+	tnc.dataOut = dataOut
 
 	// Multiplex the possible TNC->HOST streams (TCP needs two streams) into a single channel of frames
 	frames := make(chan frame)
 	errors := make(chan error)
 
 	if tnc.isTCP {
-		go decodeTNCStream('c', rd, tnc.isTCP, frames, errors)
-		go decodeTNCStream('d', bufio.NewReader(tnc.dataConn), tnc.isTCP, frames, errors)
+		go decodeTNCStream('c', rd, tnc.isTCP, frames, errors, tnc.done)
+		go decodeTNCStream('d', bufio.NewReader(tnc.dataConn), tnc.isTCP, frames, errors, tnc.done)
 	} else {
-		go decodeTNCStream('*', rd, false, frames, errors)
+		go decodeTNCStream('*', rd, false, frames, errors, tnc.done)
 	}
 
 	go func() {
@@ -203,6 +226,8 @@ func (tnc *TNC) runControlLoop() error {
 			var frame frame
 			var err error
 			select {
+			case <-tnc.done:
+				return
 			case frame = <-frames:
 			case err = <-errors:
 			}
@@ -235,7 +260,7 @@ func (tnc *TNC) runControlLoop() error {
 				case d.IDFrame():
 					call, _, err := parseIDFrame(d)
 					if err == nil {
-						tnc.heard[call] = time.Now()
+						tnc.recordHeard(call, time.Now())
 					} else if debugEnabled() {
 						log.Println(err)
 					}
@@ -277,12 +302,6 @@ func (tnc *TNC) runControlLoop() error {
 
 		tnc.close()
 	}()
-
-	out := make(chan string)
-	dataOut := make(chan []byte)
-
-	tnc.out = out
-	tnc.dataOut = dataOut
 
 	go func() {
 		for {
@@ -350,6 +369,7 @@ func (tnc *TNC) Close() error {
 	if tnc.closed {
 		return nil
 	}
+	defer tnc.close()
 
 	if err := tnc.SetListenEnabled(false); err != nil {
 		return err
@@ -359,24 +379,26 @@ func (tnc *TNC) Close() error {
 		return err
 	}
 
-	tnc.close()
 	return nil
 }
 
 func (tnc *TNC) close() {
 	tnc.closeOnce.Do(func() {
 		tnc.closed = true
-
+		close(tnc.done)
 		tnc.beacon.Close()
 		tnc.eof()
-
 		tnc.ctrl.Close()
-
+		if tnc.dataConn != nil {
+			tnc.dataConn.Close()
+		}
 		tnc.in.Close()
-		close(tnc.out)
-		close(tnc.dataOut)
-
-		// no need for a finalizer anymore
+		if tnc.out != nil {
+			close(tnc.out)
+		}
+		if tnc.dataOut != nil {
+			close(tnc.dataOut)
+		}
 		runtime.SetFinalizer(tnc, nil)
 	})
 }
@@ -547,10 +569,35 @@ func (tnc *TNC) ListenEnabled() StateReceiver {
 	return tnc.in.ListenState()
 }
 
+// recordHeard keeps a bounded, synchronized history of received callsigns.
+func (tnc *TNC) recordHeard(call string, at time.Time) {
+	tnc.heardMu.Lock()
+	defer tnc.heardMu.Unlock()
+	if _, exists := tnc.heard[call]; !exists && len(tnc.heard) >= 1024 {
+		var oldest string
+		var oldestTime time.Time
+		for c, when := range tnc.heard {
+			if oldest == "" || when.Before(oldestTime) {
+				oldest, oldestTime = c, when
+			}
+		}
+		delete(tnc.heard, oldest)
+	}
+	tnc.heard[call] = at
+}
+
 // Heard returns all stations heard by the TNC since it was opened.
 //
 // The returned map is a map from callsign to last time the station was heard.
-func (tnc *TNC) Heard() map[string]time.Time { return tnc.heard }
+func (tnc *TNC) Heard() map[string]time.Time {
+	tnc.heardMu.RLock()
+	defer tnc.heardMu.RUnlock()
+	copy := make(map[string]time.Time, len(tnc.heard))
+	for call, at := range tnc.heard {
+		copy[call] = at
+	}
+	return copy
+}
 
 // Enable/disable TNC response to an ARQ connect request.
 //

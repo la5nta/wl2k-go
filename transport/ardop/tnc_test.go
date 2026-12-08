@@ -22,6 +22,7 @@ func TestTNCCloseConcurrent(t *testing.T) {
 		out:     make(chan string),
 		dataOut: make(chan []byte),
 		ctrl:    nopReadWriteCloser{},
+		done:    make(chan struct{}),
 	}
 
 	var wg sync.WaitGroup
