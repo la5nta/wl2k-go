@@ -13,6 +13,7 @@ package ax25
 #include <netax25/axlib.h>
 #include <netax25/axconfig.h>
 #include <fcntl.h>
+#include <stdlib.h>
 */
 import "C"
 
@@ -51,7 +52,11 @@ type ax25Listener struct {
 	closeErr  error
 }
 
-func portExists(port string) bool { return C.ax25_config_get_dev(C.CString(port)) != nil }
+func portExists(port string) bool {
+	p := C.CString(port)
+	defer C.free(unsafe.Pointer(p))
+	return C.ax25_config_get_dev(p) != nil
+}
 
 func loadPorts() (int, error) {
 	if numAXPorts > 0 {
@@ -421,8 +426,10 @@ func (a *ax25Addr) ax25_address() ax25_address {
 }
 
 func (a *ax25Addr) setPort(port string) (err error) {
+	p := C.CString(port)
+	defer C.free(unsafe.Pointer(p))
 	C.ax25_aton_entry(
-		C.ax25_config_get_addr(C.CString(port)),
+		C.ax25_config_get_addr(p),
 		&a.fsa_digipeater[0].ax25_call[0],
 	)
 	a.fsa_ax25.sax25_ndigis = 1
@@ -431,8 +438,10 @@ func (a *ax25Addr) setPort(port string) (err error) {
 
 func newAX25Addr(address string) ax25Addr {
 	var addr C.struct_full_sockaddr_ax25
+	p := C.CString(address)
+	defer C.free(unsafe.Pointer(p))
 
-	if C.ax25_aton(C.CString(address), &addr) < 0 {
+	if C.ax25_aton(p, &addr) < 0 {
 		panic("ax25_aton")
 	}
 	addr.fsa_ax25.sax25_family = syscall.AF_AX25

@@ -8,6 +8,7 @@
 package ax25
 
 //#include <sys/socket.h>
+//#include <stdlib.h>
 import "C"
 
 import (
@@ -67,6 +68,7 @@ func (b *ax25Beacon) Now() error {
 	}
 
 	msg := C.CString(b.message)
+	defer C.free(unsafe.Pointer(msg))
 	_, err := C.sendto(
 		C.int(socket),
 		unsafe.Pointer(msg),
