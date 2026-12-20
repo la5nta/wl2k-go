@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/albenik/go-serial/v2"
 	"github.com/la5nta/wl2k-go/fbb"
+	"go.bug.st/serial"
 )
 
 // KenwoodConn implements net.Conn using a
@@ -51,7 +51,7 @@ func DialKenwood(dev, mycall, targetcall string, config Config, logger *log.Logg
 		}
 		conn.Conn.ReadWriteCloser = c
 	} else {
-		s, err := serial.Open(dev, serial.WithBaudrate(config.SerialBaud))
+		s, err := serial.Open(dev, &serial.Mode{BaudRate: config.SerialBaud})
 		if err != nil {
 			return conn, err
 		} else {
