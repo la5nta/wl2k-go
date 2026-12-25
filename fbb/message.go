@@ -304,9 +304,9 @@ func trimLeftSpace(r *bufio.Reader) {
 	}
 }
 
-// Implements ReaderFrom for Message.
-//
-// Reads the given io.Reader and fills in values fetched from the stream.
+// ReadFrom parses a message from r and fills in its fields.
+// Its error-only signature is retained for compatibility; it does not
+// implement io.ReaderFrom.
 func (m *Message) ReadFrom(r io.Reader) error {
 	reader := bufio.NewReader(r)
 
