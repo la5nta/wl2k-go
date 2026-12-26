@@ -50,6 +50,8 @@ type TNC struct {
 	listenerActive bool
 	closed         bool
 	closeOnce      sync.Once
+	dialSendMu     sync.RWMutex
+	dialOutClosed  bool
 
 	beacon *beacon
 }
@@ -373,7 +375,10 @@ func (tnc *TNC) close() {
 		tnc.ctrl.Close()
 
 		tnc.in.Close()
+		tnc.dialSendMu.Lock()
+		tnc.dialOutClosed = true
 		close(tnc.out)
+		tnc.dialSendMu.Unlock()
 		close(tnc.dataOut)
 
 		// no need for a finalizer anymore
