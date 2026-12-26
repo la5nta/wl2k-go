@@ -1,3 +1,5 @@
+git.dl1thm.de/harenber/ax25engine v0.0.1-beta1 h1:bng2M99KU0x4w4nXdBDl4AW9GyrR8/HgFkvHRhDadXQ=
+git.dl1thm.de/harenber/ax25engine v0.0.1-beta1/go.mod h1:yyIzFc0gV1uy5trtw48I2q5YMdZYnZjGd1fz27F+H6M=
 github.com/paulrosania/go-charset v0.0.0-20190326053356-55c9d7a5834c h1:P6XGcuPTigoHf4TSu+3D/7QOQ1MbL6alNwrGhcW7sKw=
 github.com/paulrosania/go-charset v0.0.0-20190326053356-55c9d7a5834c/go.mod h1:YnNlZP7l4MhyGQ4CBRwv6ohZTPrUJJZtEv4ZgADkbs4=
 go.bug.st/serial v1.8.0 h1:ZtnmN8aYXtPlTghwSvDWPHKBHL9TM6oFDa+KpSn4SQE=
