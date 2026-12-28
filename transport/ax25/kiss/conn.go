@@ -251,7 +251,7 @@ func (c *Conn) Close() error {
 	c.mu.Unlock()
 
 	if err := c.Flush(); err == io.EOF {
-		debugf("link closed while flushing")
+		c.tnc.debugf("link closed while flushing")
 		c.tnc.forget(c.handle)
 		return nil
 	}
@@ -269,7 +269,7 @@ func (c *Conn) Close() error {
 		// the link in the engine: without this the link lingers until the
 		// engine's own timers expire (N2 and @L — forever with N2 0), and
 		// a redial to the same station would be refused with ErrExists.
-		debugf("close timeout: killing the link")
+		c.tnc.debugf("close timeout: killing the link")
 		c.tnc.forget(c.handle)
 		c.setDead(ax25.ReasonNormal)
 		kctx, kcancel := context.WithTimeout(context.Background(), 5*time.Second)

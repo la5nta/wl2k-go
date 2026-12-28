@@ -15,6 +15,7 @@ type Listener struct {
 	conns chan *Conn
 	done  chan struct{}
 	once  sync.Once
+	err   error // the Accept error, set before done is closed
 }
 
 // enqueue offers an incoming connection to the listener. It reports false
@@ -41,15 +42,17 @@ func (ln *Listener) Accept() (net.Conn, error) {
 			}
 			return c, nil
 		case <-ln.done:
-			return nil, ErrListenerClosed
+			return nil, ln.err
 		}
 	}
 }
 
 func (ln *Listener) Addr() net.Addr { return addr{dest: ln.tnc.mycall} }
 
-func (ln *Listener) Close() error {
+// closeWith ends the listener; Accept returns err.
+func (ln *Listener) closeWith(err error) {
 	ln.once.Do(func() {
+		ln.err = err
 		close(ln.done)
 		ln.tnc.mu.Lock()
 		if ln.tnc.listener == ln {
@@ -66,5 +69,14 @@ func (ln *Listener) Close() error {
 			}
 		}
 	})
+}
+
+func (ln *Listener) Close() error {
+	ln.closeWith(ErrListenerClosed)
 	return nil
+}
+
+// fail ends the listener because the TNC was lost; Accept returns err.
+func (ln *Listener) fail(err error) {
+	ln.closeWith(err)
 }
