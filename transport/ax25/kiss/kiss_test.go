@@ -3,6 +3,7 @@ package kiss
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -14,9 +15,10 @@ import (
 )
 
 // air joins two KISS-over-TCP clients by a byte relay, like two TNCs on a
-// radio channel. It returns the address both TNCs dial and a function
-// that breaks the channel, so that the remote stops answering.
-func air(t *testing.T) (string, func()) {
+// radio channel. It returns the address both TNCs dial, a function that
+// silences the channel (the remote stops answering, the devices stay
+// open) and a function that breaks it (the devices die).
+func air(t *testing.T) (string, func(), func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -24,6 +26,9 @@ func air(t *testing.T) (string, func()) {
 	}
 	var mu sync.Mutex
 	var conns []net.Conn
+	quiet := make(chan struct{})
+	var quietOnce sync.Once
+	silence := func() { quietOnce.Do(func() { close(quiet) }) }
 	breakAir := func() {
 		ln.Close()
 		mu.Lock()
@@ -46,10 +51,31 @@ func air(t *testing.T) (string, func()) {
 		mu.Lock()
 		conns = append(conns, a, b)
 		mu.Unlock()
-		go io.Copy(a, b)
-		go io.Copy(b, a)
+		// relay copies src to dst; silenced bytes are dropped.
+		relay := func(dst, src net.Conn) {
+			buf := make([]byte, 4096)
+			for {
+				src.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				n, err := src.Read(buf)
+				if n > 0 {
+					select {
+					case <-quiet:
+					default:
+						dst.Write(buf[:n])
+					}
+				}
+				if err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						continue
+					}
+					return
+				}
+			}
+		}
+		go relay(a, b)
+		go relay(b, a)
 	}()
-	return ln.Addr().String(), breakAir
+	return ln.Addr().String(), silence, breakAir
 }
 
 // testConfig is a Config with fast timers for the virtual channel.
@@ -64,7 +90,7 @@ func testConfig(device string) Config {
 
 func openPair(t *testing.T) (a, b *TNC) {
 	t.Helper()
-	addr, _ := air(t)
+	addr, _, _ := air(t)
 	a, err := Open(testConfig("tcp:"+addr), "DL0XR")
 	if err != nil {
 		t.Fatal(err)
@@ -279,7 +305,7 @@ func TestDialFailure(t *testing.T) {
 }
 
 func TestCloseTimeoutKillsLink(t *testing.T) {
-	addr, breakAir := air(t)
+	addr, silence, _ := air(t)
 	cfg := testConfig("tcp:" + addr)
 	cfg.Params = "F 20;N 100" // slow engine timers: only the close timeout ends the link
 
@@ -323,9 +349,10 @@ func TestCloseTimeoutKillsLink(t *testing.T) {
 		t.Fatal("accept timeout")
 	}
 
-	// The remote stops answering. The engine's own timers are slow
-	// (N2 100), so only the close timeout can end the link.
-	breakAir()
+	// The remote stops answering (the channel is silenced, the devices
+	// stay open). The engine's own timers are slow (N2 100), so only
+	// the close timeout can end the link.
+	silence()
 
 	old := closeTimeout
 	closeTimeout = time.Second
@@ -385,7 +412,7 @@ func TestDoAfterTNCClosed(t *testing.T) {
 func TestDialCloseRace(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		func() {
-			addr, _ := air(t)
+			addr, _, _ := air(t)
 			a, err := Open(testConfig("tcp:"+addr), "DL0XR")
 			if err != nil {
 				t.Fatal(err)
@@ -441,5 +468,120 @@ func TestDialCloseRace(t *testing.T) {
 			}
 			<-closec
 		}()
+	}
+}
+
+// TestOpenFailure checks that Open returns the real error of a device
+// that does not exist, without waiting for a timeout.
+func TestOpenFailure(t *testing.T) {
+	start := time.Now()
+	_, err := Open(testConfig("tcp:127.0.0.1:1"), "DL0XR")
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	// The real dial error must be in the chain; its wording is
+	// platform specific ("connection refused" on Linux, "actively
+	// refused" on Windows, say), so check the type, not the text.
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) {
+		t.Fatalf("open error %v does not wrap the dial error", err)
+	}
+	if !strings.Contains(err.Error(), "tcp:127.0.0.1:1") {
+		t.Fatalf("open error %v does not name the device", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("open took %v, want the immediate dial error", d)
+	}
+	t.Logf("open error after %v: %v", time.Since(start).Round(time.Millisecond), err)
+}
+
+// TestTNCLost checks that when the device dies, the connections and the
+// listener fail and Ping reports the reason, so that the caller (Pat's
+// ModemHub) can drop and reopen the modem.
+func TestTNCLost(t *testing.T) {
+	addr, _, breakAir := air(t)
+	a, err := Open(testConfig("tcp:"+addr), "DL0XR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Open(testConfig("tcp:"+addr), "DL1THM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	ln, err := a.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// A link is up before the device dies.
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := b.DialContext(ctx, "DL0XR")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	var ca net.Conn
+	select {
+	case ca = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("accept timeout")
+	}
+	defer ca.Close()
+
+	// The devices die.
+	breakAir()
+
+	// Ping reports the reason, on both TNCs.
+	for name, tnc := range map[string]*TNC{"a": a, "b": b} {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if err := tnc.Ping(); err != nil {
+				t.Logf("%s ping: %v", name, err)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s ping still ok after the device died", name)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// The listener fails with the reason, not with ErrListenerClosed.
+	if _, err := ln.Accept(); err == nil {
+		t.Fatal("accept after device loss: want an error")
+	} else if errors.Is(err, ErrListenerClosed) {
+		t.Fatalf("accept after device loss: got ErrListenerClosed, want the TNC error")
+	} else {
+		t.Logf("accept after device loss: %v", err)
+	}
+
+	// The link ends: Read returns EOF.
+	ca.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := ca.Read(make([]byte, 256)); err != io.EOF {
+		t.Fatalf("read after device loss: want EOF, got %v", err)
+	}
+
+	// New dials and listens fail with the reason.
+	if _, err := b.DialContext(context.Background(), "DL0XR"); err == nil {
+		t.Fatal("dial after device loss: want an error")
+	} else {
+		t.Logf("dial after device loss: %v", err)
+	}
+	if _, err := a.Listen(); err == nil {
+		t.Fatal("listen after device loss: want an error")
+	} else {
+		t.Logf("listen after device loss: %v", err)
 	}
 }

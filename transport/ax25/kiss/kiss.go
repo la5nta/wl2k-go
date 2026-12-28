@@ -34,6 +34,12 @@
 // All AX.25 timers and retries (T1, T2, T3, N2, DAMA) live in the
 // ax25engine engine; this package only adapts its host API and does
 // the flow control towards the net.Conn consumer.
+//
+// The device is opened with a single attempt: Open returns the real
+// error. When the TNC is lost later, the connections and the listener
+// fail and Ping reports the reason, so that the caller (Pat's ModemHub)
+// can drop and reopen the modem. Nothing is logged unless a Logger is
+// configured.
 package kiss
 
 import (
@@ -42,8 +48,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +81,11 @@ type Config struct {
 	// mode starts (300, 1200, 9600, ...); 0 leaves it as it is.
 	SCSPacketBaud int
 
+	// SCSPacketPort sets the packet radio port of an SCS modem before KISS
+	// mode starts ("PRPort 1", e.g. 1 for Main on the P4dragon DR-7800);
+	// 0 leaves it as it is.
+	SCSPacketPort int
+
 	// Port is the KISS port of the TNC (0..15).
 	Port uint8
 
@@ -102,21 +111,19 @@ type Config struct {
 	// overriding the defaults.
 	Params string
 
-	// Monitor logs every frame sent and received.
+	// Monitor logs every frame sent and received (requires Logger).
 	Monitor bool
 
-	// Debug logs the SCS dialogue and the raw KISS bytes.
+	// Debug logs the SCS dialogue, the raw KISS bytes and stack events
+	// (requires Logger).
 	Debug bool
 
-	// Logger for the stack and the TNC; nil defaults to log.Default().
+	// Logger for the stack and the TNC; nil: no logging.
 	Logger *log.Logger
 }
 
 // ErrTNCClosed is returned when the TNC is closed.
 var ErrTNCClosed = errors.New("TNC closed")
-
-// openTimeout is how long Open waits for the TNC to come up.
-const openTimeout = 10 * time.Second
 
 // TNC is a KISS TNC with the AX.25 stack running on it.
 //
@@ -136,6 +143,7 @@ type TNC struct {
 	conns    map[uint32]*Conn
 	listener *Listener
 	closed   bool
+	err      error // why the TNC was lost; nil while it runs
 }
 
 // Open opens the KISS TNC of cfg, starts the AX.25 stack on it and registers
@@ -194,6 +202,7 @@ func Open(cfg Config, mycall string) (*TNC, error) {
 			SendParams:    true,
 			Init:          cfg.Init,
 			SCSPacketBaud: cfg.SCSPacketBaud,
+			SCSPacketPort: cfg.SCSPacketPort,
 			Logger:        cfg.Logger,
 			Debug:         cfg.Debug,
 		},
@@ -206,21 +215,22 @@ func Open(cfg Config, mycall string) (*TNC, error) {
 	t.wg.Add(1)
 	go func() { defer t.wg.Done(); t.port.Run(t.ctx) }()
 
-	// Wait for the TNC to open (and an SCS modem to enter KISS mode).
-	deadline := time.Now().Add(openTimeout)
-	for !t.port.Connected() && time.Now().Before(deadline) {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !t.port.Connected() {
+	// The stack makes one open attempt; wait for its real result.
+	if err := <-t.port.Opened(); err != nil {
 		t.Close()
-		return nil, fmt.Errorf("TNC %s did not come up (see log)", cfg.Device)
+		return nil, fmt.Errorf("open KISS TNC %s: %w", cfg.Device, err)
 	}
+
+	// When the port ends because the TNC was lost, fail the connections
+	// and the listener and remember the reason for Ping.
+	t.wg.Add(1)
+	go func() { defer t.wg.Done(); t.watch() }()
 
 	ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
 	defer cancel()
 	t.port.AddCall(ctx, t.mycall)
 
-	debugf("TNC %s open, %s registered", cfg.Device, t.mycall)
+	t.debugf("TNC %s open, %s registered", cfg.Device, t.mycall)
 	return t, nil
 }
 
@@ -263,12 +273,71 @@ func (t *TNC) Close() error {
 	return nil
 }
 
-// Ping reports whether the TNC is open.
-func (t *TNC) Ping() error {
-	if t.port.Connected() {
-		return nil
+// watch waits for the port to end and fails everything on it when the
+// TNC was lost (not when Close cancelled the context).
+func (t *TNC) watch() {
+	<-t.port.Done()
+	if err := t.port.Err(); err != nil {
+		t.fail(err)
 	}
-	return errors.New("TNC not connected")
+}
+
+// fail stores why the TNC is gone and ends all connections and the
+// listener with it. It is a no-op once Close has run.
+func (t *TNC) fail(err error) {
+	t.mu.Lock()
+	if t.closed || t.err != nil {
+		t.mu.Unlock()
+		return
+	}
+	t.err = err
+	ln := t.listener
+	t.listener = nil
+	conns := t.conns
+	t.conns = make(map[uint32]*Conn)
+	t.mu.Unlock()
+
+	for _, c := range conns {
+		c.setDead(ax25.ReasonLinkFailure)
+	}
+	if ln != nil {
+		ln.fail(err)
+	}
+	t.debugf("TNC lost: %v", err)
+}
+
+// failure is why the TNC was lost, or nil.
+func (t *TNC) failure() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.err
+}
+
+// lossErr is why the TNC was lost, or nil. It also checks the port's own
+// error, which the port stores before the watcher processes it.
+func (t *TNC) lossErr() error {
+	if err := t.failure(); err != nil {
+		return err
+	}
+	return t.port.Err()
+}
+
+// Ping reports whether the TNC is open, and why it was lost when it is
+// not.
+func (t *TNC) Ping() error {
+	if err := t.lossErr(); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
+		return ErrTNCClosed
+	}
+	if !t.port.Connected() {
+		return errors.New("TNC not connected")
+	}
+	return nil
 }
 
 // SendUI sends data as a UI frame from the own call to dst (used for beacons).
@@ -277,6 +346,9 @@ func (t *TNC) SendUI(data []byte, dst string) error {
 	defer cancel()
 	var ok bool
 	if err := t.port.Do(ctx, func(e *ax25.Engine) { ok = e.SendUI(t.mycall, dst, ax25.PIDText, data) }); err != nil {
+		if ferr := t.lossErr(); ferr != nil {
+			return ferr
+		}
 		return err
 	}
 	if !ok {
@@ -291,6 +363,12 @@ func (t *TNC) SendUI(data []byte, dst string) error {
 func (t *TNC) Listen() (net.Listener, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.err != nil {
+		return nil, t.err
+	}
+	if err := t.port.Err(); err != nil {
+		return nil, err
+	}
 	if t.closed {
 		return nil, ErrTNCClosed
 	}
@@ -322,6 +400,9 @@ func (t *TNC) DialContext(ctx context.Context, target string, via ...string) (ne
 	t.mu.Lock()
 	closed := t.closed
 	t.mu.Unlock()
+	if err := t.lossErr(); err != nil {
+		return nil, err
+	}
 	if closed {
 		return nil, ErrTNCClosed
 	}
@@ -342,6 +423,12 @@ func (t *TNC) DialContext(ctx context.Context, target string, via ...string) (ne
 		t.conns[h] = c
 		t.mu.Unlock()
 	})
+	if err != nil {
+		// The port ended (the TNC was lost, say): report the real reason.
+		if ferr := t.lossErr(); ferr != nil {
+			err = ferr
+		}
+	}
 	if err == nil {
 		if c.connectErr != nil {
 			err = c.connectErr
@@ -417,11 +504,11 @@ func (t *TNC) PortEvent(p *stack.Port, e *ax25.Engine, ev ax25.Event) {
 			c.setDead(ev.Reason)
 		}
 	case ax25.EvConnectRequest:
-		debugf("connect request from %s refused", ev.Path)
+		t.debugf("connect request from %s refused", ev.Path)
 	case ax25.EvLinkReset:
-		debugf("link reset %s - %s (remote %v)", ev.MyCall, ev.Path, ev.Remote)
+		t.debugf("link reset %s - %s (remote %v)", ev.MyCall, ev.Path, ev.Remote)
 	case ax25.EvFrameReject:
-		debugf("frame reject %s - %s: %s (remote %v)", ev.MyCall, ev.Path, ax25.FormatFRMR(ev.FRMR), ev.Remote)
+		t.debugf("frame reject %s - %s: %s (remote %v)", ev.MyCall, ev.Path, ax25.FormatFRMR(ev.FRMR), ev.Remote)
 	}
 }
 
@@ -436,13 +523,13 @@ func (t *TNC) incoming(e *ax25.Engine, ev ax25.Event) {
 	ln := t.listener
 	t.mu.Unlock()
 	if ln == nil {
-		debugf("connect from %s refused: no listener", peer)
+		t.debugf("connect from %s refused: no listener", peer)
 		e.Refuse(ev.Handle, true)
 		return
 	}
 	c := newConn(t, ev.Handle, ev.MyCall, peer, nil)
 	if !ln.enqueue(c) {
-		debugf("connect from %s refused: listener busy", peer)
+		t.debugf("connect from %s refused: listener busy", peer)
 		e.Refuse(ev.Handle, true)
 		return
 	}
@@ -450,12 +537,12 @@ func (t *TNC) incoming(e *ax25.Engine, ev ax25.Event) {
 	t.conns[ev.Handle] = c
 	t.mu.Unlock()
 	e.Accept(ev.Handle)
-	debugf("connect from %s accepted", peer)
+	t.debugf("connect from %s accepted", peer)
 }
 
-func debugf(format string, v ...interface{}) {
-	if t, _ := strconv.ParseBool(os.Getenv("AX25KISS_DEBUG")); !t {
-		return
+// debugf logs when Debug and a Logger are configured.
+func (t *TNC) debugf(format string, v ...any) {
+	if t.cfg.Debug && t.cfg.Logger != nil {
+		t.cfg.Logger.Printf(format, v...)
 	}
-	log.Printf(format, v...)
 }
