@@ -5,6 +5,7 @@
 package ardop
 
 import (
+	"context"
 	"log"
 	"time"
 )
@@ -39,6 +40,7 @@ func (r StateReceiver) doneChan() <-chan struct{} {
 type rawReceiver struct {
 	msgs chan ctrlMsg  // read from this to receive broadcasts
 	done chan struct{} // close this to unregister
+	wake chan<- struct{}
 }
 
 func (r rawReceiver) Msgs() <-chan ctrlMsg {
@@ -47,6 +49,12 @@ func (r rawReceiver) Msgs() <-chan ctrlMsg {
 
 func (r rawReceiver) Close() {
 	close(r.done)
+	if r.wake != nil {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (r rawReceiver) sendChan() chan<- ctrlMsg {
@@ -60,6 +68,8 @@ func (r rawReceiver) doneChan() <-chan struct{} {
 type broadcaster struct {
 	msgs     chan ctrlMsg  // send on this will broadcast
 	register chan receiver // send on this will register
+	wake     chan struct{} // coalesced requests to remove canceled dial listeners
+	done     chan struct{}
 }
 
 func newBroadcaster() broadcaster {
@@ -68,9 +78,12 @@ func newBroadcaster() broadcaster {
 	b := broadcaster{
 		msgs:     make(chan ctrlMsg),
 		register: make(chan receiver),
+		wake:     make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 
 	go func() {
+		defer close(b.done)
 		defer func() {
 			for _, r := range receivers {
 				close(r.sendChan())
@@ -82,6 +95,16 @@ func newBroadcaster() broadcaster {
 			select {
 			case r := <-b.register:
 				receivers = append(receivers, r)
+			case <-b.wake:
+				for i := 0; i < len(receivers); {
+					select {
+					case <-receivers[i].doneChan():
+						close(receivers[i].sendChan())
+						receivers = append(receivers[:i], receivers[i+1:]...)
+					default:
+						i++
+					}
+				}
 			case msg, ok := <-b.msgs:
 				if !ok {
 					return
@@ -114,11 +137,23 @@ func newBroadcaster() broadcaster {
 
 func (b *broadcaster) Listen() rawReceiver {
 	r := rawReceiver{
-		make(chan ctrlMsg, 3),
-		make(chan struct{}),
+		msgs: make(chan ctrlMsg, 3),
+		done: make(chan struct{}),
 	}
 	b.register <- r
 	return r
+}
+
+func (b *broadcaster) listenDial(ctx context.Context) (rawReceiver, error) {
+	r := rawReceiver{msgs: make(chan ctrlMsg, 3), done: make(chan struct{}), wake: b.wake}
+	select {
+	case <-ctx.Done():
+		return rawReceiver{}, ctx.Err()
+	case <-b.done:
+		return rawReceiver{}, ErrTNCClosed
+	case b.register <- r:
+		return r, nil
+	}
 }
 
 func (b *broadcaster) ListenState() StateReceiver {
