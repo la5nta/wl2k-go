@@ -7,9 +7,12 @@ package ardop
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/la5nta/wl2k-go/transport"
 )
@@ -18,6 +21,10 @@ import (
 const DefaultConnectRequests = 10
 
 // DialURL dials ardop:// URLs.
+//
+// The URL user, if present, temporarily overrides MYCALL. Restoration of the
+// previous callsign is attempted on dial failure or connection close; errors
+// are logged.
 //
 // Accepted query parameters:
 //   - bw: The ARQ bandwidth for this connection.
@@ -45,7 +52,14 @@ func (tnc *TNC) DialURL(url *transport.URL) (net.Conn, error) {
 		}
 	}
 
-	return tnc.DialBandwidth(url.Target, bw, connectRequests)
+	var mycall string
+	if url.User != nil {
+		mycall = url.User.Username()
+	}
+	if strings.IndexFunc(mycall, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return nil, fmt.Errorf("invalid source callsign")
+	}
+	return tnc.dialBandwidth(url.Target, bw, connectRequests, mycall)
 }
 
 // DialURLContext dials ardop:// URLs with cancellation support. See DialURL.
@@ -80,6 +94,10 @@ func (tnc *TNC) Dial(targetcall string) (net.Conn, error) {
 //
 // The ARQ bandwidth setting is reverted on any Dial error and when calling conn.Close().
 func (tnc *TNC) DialBandwidth(targetcall string, bw Bandwidth, connectRequests int) (net.Conn, error) {
+	return tnc.dialBandwidth(targetcall, bw, connectRequests, "")
+}
+
+func (tnc *TNC) dialBandwidth(targetcall string, bw Bandwidth, connectRequests int, mycall string) (result net.Conn, retErr error) {
 	if tnc.closed {
 		return nil, ErrTNCClosed
 	}
@@ -89,6 +107,36 @@ func (tnc *TNC) DialBandwidth(targetcall string, bw Bandwidth, connectRequests i
 	}
 
 	var defers []func() error
+	defer func() {
+		if retErr != nil {
+			for _, fn := range defers {
+				_ = fn()
+			}
+		}
+	}()
+
+	if mycall != "" {
+		if !tnc.Idle() {
+			return nil, ErrConnectInProgress
+		}
+		current, err := tnc.get(cmdMyCall)
+		if err != nil {
+			return nil, fmt.Errorf("get current callsign: %w", err)
+		}
+		original := current.(string)
+		if !strings.EqualFold(original, mycall) {
+			if err := tnc.SetMycall(mycall); err != nil {
+				return nil, fmt.Errorf("set source callsign: %w", err)
+			}
+			defers = append(defers, func() error {
+				if err := tnc.SetMycall(original); err != nil {
+					log.Printf("ardop: failed to restore source callsign: %v", err)
+					return fmt.Errorf("restore source callsign: %w", err)
+				}
+				return nil
+			})
+		}
+	}
 	if !bw.IsZero() {
 		currentBw, err := tnc.ARQBandwidth()
 		if err != nil {
@@ -97,7 +145,8 @@ func (tnc *TNC) DialBandwidth(targetcall string, bw Bandwidth, connectRequests i
 		if err := tnc.SetARQBandwidth(bw); err != nil {
 			return nil, err
 		}
-		defers = append(defers, func() error { return tnc.SetARQBandwidth(currentBw) })
+		// Restore bandwidth before MYCALL, as with the previous dial/close path.
+		defers = append([]func() error{func() error { return tnc.SetARQBandwidth(currentBw) }}, defers...)
 	}
 
 	// Handle busy channel with BusyFunc if provided.
@@ -108,23 +157,17 @@ func (tnc *TNC) DialBandwidth(targetcall string, bw Bandwidth, connectRequests i
 	}
 
 	if err := tnc.arqCall(targetcall, connectRequests); err != nil {
-		for _, fn := range defers {
-			_ = fn()
-		}
 		return nil, err
 	}
 
-	mycall, err := tnc.MyCall()
+	localCall, err := tnc.MyCall()
 	if err != nil {
-		for _, fn := range defers {
-			_ = fn()
-		}
 		return nil, fmt.Errorf("Error when getting mycall: %s", err)
 	}
 
 	tnc.data = &tncConn{
 		remoteAddr: Addr{targetcall},
-		localAddr:  Addr{mycall},
+		localAddr:  Addr{localCall},
 		ctrlOut:    tnc.out,
 		dataOut:    tnc.dataOut,
 		ctrlIn:     tnc.in,
