@@ -367,6 +367,13 @@ func (tnc *TNC) close() {
 	tnc.closeOnce.Do(func() {
 		tnc.closed = true
 
+		// The TNC keys the radio through us (PTT TRUE/FALSE). If it went
+		// away mid-transmission, no PTT FALSE will ever come: release PTT
+		// so the radio is not left transmitting.
+		if tnc.ptt != nil {
+			tnc.ptt.SetPTT(false)
+		}
+
 		tnc.beacon.Close()
 		tnc.eof()
 
