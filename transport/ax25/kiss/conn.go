@@ -213,6 +213,21 @@ func (c *Conn) Flush() error {
 	return c.waitOutstanding(ctx, func(n int) bool { return n == 0 })
 }
 
+// TxBufferLen implements the transport.TxBuffer interface: it returns the
+// information bytes of the I frames queued or awaiting acknowledgement.
+func (c *Conn) TxBufferLen() int {
+	if c.isDead() {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var n int
+	if err := c.tnc.port.Do(ctx, func(e *ax25.Engine) { n = e.OutstandingBytes(c.handle) }); err != nil {
+		return 0
+	}
+	return n
+}
+
 // waitOutstanding blocks until stop reports true for the number of
 // unacknowledged frames of the link, the link ends, or ctx expires.
 func (c *Conn) waitOutstanding(ctx context.Context, stop func(int) bool) error {

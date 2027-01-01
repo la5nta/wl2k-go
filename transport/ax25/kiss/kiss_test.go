@@ -192,6 +192,68 @@ func TestConnectExchange(t *testing.T) {
 	}
 }
 
+func TestTxBufferLen(t *testing.T) {
+	addr, silence, _ := air(t)
+	a, err := Open(testConfig("tcp:"+addr), "DL0XR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	b, err := Open(testConfig("tcp:"+addr), "DL1THM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+
+	ln, err := a.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := b.DialContext(ctx, "DL0XR")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	cb := conn.(*Conn)
+
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("accept timeout")
+	}
+
+	// Acknowledged data leaves nothing in the buffer.
+	if _, err := cb.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cb.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if got := cb.TxBufferLen(); got != 0 {
+		t.Fatalf("after flush: %d bytes outstanding, want 0", got)
+	}
+
+	// Unacknowledged data is reported until the remote answers.
+	silence()
+	msg := make([]byte, 300)
+	if _, err := cb.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cb.TxBufferLen(); got != len(msg) {
+		t.Fatalf("while unacknowledged: %d bytes outstanding, want %d", got, len(msg))
+	}
+}
+
 func TestTransfer(t *testing.T) {
 	a, b := openPair(t)
 
